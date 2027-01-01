@@ -1022,6 +1022,35 @@ void InferShapeForFunctionNode(
 
 namespace {
 
+// Collects the names that the nodes of a graph, including those in nested subgraphs, read.
+void CollectReferencedNames(const GraphProto& graph, std::unordered_set<std::string>& names) {
+  for (const auto& node : graph.node()) {
+    names.insert(node.input().begin(), node.input().end());
+    for (const auto& attr : node.attribute()) {
+      if (attr.has_g()) {
+        CollectReferencedNames(attr.g(), names);
+      }
+    }
+  }
+}
+
+// Returns the propagated values of an enclosing graph that a subgraph reads.
+DataValueMap CopyReferencedValues(const GraphProto& subgraph, const DataValueMap& outer_values) {
+  DataValueMap values;
+  if (outer_values.empty()) {
+    return values;
+  }
+  std::unordered_set<std::string> referenced_names;
+  CollectReferencedNames(subgraph, referenced_names);
+  for (const auto& name : referenced_names) {
+    const auto it = outer_values.find(name);
+    if (it != outer_values.end()) {
+      values.insert(*it);
+    }
+  }
+  return values;
+}
+
 // Note: input_types plays a dual role for this context: an entry with
 // value_case() == TypeProto::ValueCase::VALUE_NOT_SET indicates that the corresponding
 // (optional) input is absent, while any other value indicates that the input is present
@@ -1212,6 +1241,15 @@ std::vector<const TypeProto*> GraphInferencerImpl::doInferencing(
   // future: pass inputData into InferShapes either directly, or indirectly by
   // updating initializers that match subgraph inputs.
   (void)input_data;
+
+  // A subgraph can use the values propagated in the enclosing graphs, but the values propagated
+  // inside it must stay there: its sibling subgraphs, and the nodes that follow the current one,
+  // may use the same names for other values.
+  DataValueMap subgraph_shape_data_by_name;
+  if (context_->generated_shape_data_by_name != nullptr) {
+    subgraph_shape_data_by_name = CopyReferencedValues(*g_, *context_->generated_shape_data_by_name);
+  }
+
   InferShapesImpl(
       g_,
       *context_->outer_scope_value_types_by_name, // never null
@@ -1220,7 +1258,7 @@ std::vector<const TypeProto*> GraphInferencerImpl::doInferencing(
       symbol_table,
       context_->model_local_functions,
       context_->schema_registry,
-      context_->generated_shape_data_by_name);
+      &subgraph_shape_data_by_name);
 
   std::vector<const TypeProto*> graph_output_types;
   graph_output_types.reserve(g_->output().size());

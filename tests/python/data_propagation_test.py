@@ -398,3 +398,116 @@ class TestDataPropagation(TestShapeInferenceHelper):
         inferred_model = onnx.shape_inference.infer_shapes(model, True, True, True)
         output = inferred_model.graph.output[0]
         assert output.type.tensor_type.shape.dim[0].dim_value == 256
+
+    @staticmethod
+    def _dims(graph: onnx.GraphProto, name: str) -> list[int | str]:
+        """Returns the inferred dimensions of a value defined in the given graph."""
+        value = next(v for v in [*graph.value_info, *graph.output] if v.name == name)
+        return [
+            dim.dim_value if dim.HasField("dim_value") else dim.dim_param
+            for dim in value.type.tensor_type.shape.dim
+        ]
+
+    def test_sibling_subgraphs_reuse_names(self) -> None:
+        """The value of "shape" in one branch must not be used in the other one."""
+        model = onnx.parser.parse_model(
+            """
+            <ir_version: 9, opset_import: [ "" : 18]>
+            agraph (bool c, float[2, 3] x, float[3, 4] y) => (float[A, B] z)
+            {
+                z = If (c) <
+                    then_branch = then_graph () => (float[C, D] then_out) {
+                        shape = Shape (x)
+                        then_out = ConstantOfShape (shape)
+                    },
+                    else_branch = else_graph () => (float[E, F] else_out) {
+                        shape = Shape (y)
+                        else_out = ConstantOfShape (shape)
+                    }
+                >
+            }
+            """
+        )
+        inferred = onnx.shape_inference.infer_shapes(model, True, True, True)
+        else_graph, then_graph = sorted(
+            (attr.g for attr in inferred.graph.node[0].attribute),
+            key=lambda graph: graph.name,
+        )
+        assert self._dims(then_graph, "then_out") == [2, 3]
+        assert self._dims(else_graph, "else_out") == [3, 4]
+        assert self._dims(inferred.graph, "z") == ["A", "B"]
+
+    def test_unknown_value_in_sibling_subgraph(self) -> None:
+        """An unknown value stays unknown if the other branch knows a value of that name."""
+        model = onnx.parser.parse_model(
+            """
+            <ir_version: 9, opset_import: [ "" : 18]>
+            agraph (bool c, float[6] x, float[2, 3] y, int64[2] dynamic) => (float[A, B] z)
+            {
+                z = If (c) <
+                    then_branch = then_graph () => (float[C, D] then_out) {
+                        shape = Shape (y)
+                        then_out = Reshape (x, shape)
+                    },
+                    else_branch = else_graph () => (float[E, F] else_out) {
+                        shape = Abs (dynamic)
+                        else_out = Reshape (x, shape)
+                    }
+                >
+            }
+            """
+        )
+        inferred = onnx.shape_inference.infer_shapes(model, True, True, True)
+        else_graph, then_graph = sorted(
+            (attr.g for attr in inferred.graph.node[0].attribute),
+            key=lambda graph: graph.name,
+        )
+        assert self._dims(then_graph, "then_out") == [2, 3]
+        assert self._dims(else_graph, "else_out") == ["E", "F"]
+        assert self._dims(inferred.graph, "z") == ["A", "B"]
+
+    def test_name_reused_after_subgraph(self) -> None:
+        """A name of a subgraph is free again in the nodes that follow it."""
+        model = onnx.parser.parse_model(
+            """
+            <ir_version: 9, opset_import: [ "" : 18]>
+            agraph (bool c, float[2, 3] x) => (float[A, B] y, float[C] z)
+            {
+                y = If (c) <
+                    then_branch = then_graph () => (float[D, E] then_out) {
+                        shape = Shape (x)
+                        then_out = ConstantOfShape (shape)
+                    },
+                    else_branch = else_graph () => (float[F, G] else_out) {
+                        else_out = Identity (x)
+                    }
+                >
+                shape = Shape <start = 1> (x)
+                result = ConstantOfShape (shape)
+                z = Identity (result)
+            }
+            """
+        )
+        inferred = onnx.shape_inference.infer_shapes(model, True, True, True)
+        assert self._dims(inferred.graph, "result") == [3]
+
+    def test_value_propagated_into_subgraph(self) -> None:
+        model = onnx.parser.parse_model(
+            """
+            <ir_version: 9, opset_import: [ "" : 18]>
+            agraph (bool c, float[2, N] x) => (y)
+            {
+                shape = Shape (x)
+                y = If (c) <
+                    then_branch = then_graph () => (then_out) {
+                        then_out = ConstantOfShape (shape)
+                    },
+                    else_branch = else_graph () => (else_out) {
+                        else_out = Identity (x)
+                    }
+                >
+            }
+            """
+        )
+        inferred = onnx.shape_inference.infer_shapes(model, True, True, True)
+        assert self._dims(inferred.graph, "y") == [2, "N"]
