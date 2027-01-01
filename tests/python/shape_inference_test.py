@@ -949,9 +949,8 @@ class TestShapeInference(TestShapeInferenceHelper):
             opset_imports=[helper.make_opsetid(ONNX_DOMAIN, version)],
         )
 
-    @pytest.mark.parametrize("version", all_versions_for("Reshape"))
+    @pytest.mark.parametrize("version", all_versions_for("Reshape", since=5))
     def test_reshape_dynamic_shape_known_rank(self, version) -> None:
-        self.skipIf(version < 14, "Rank inference is added from Version 14")
         graph = self._make_graph(
             [("x", TensorProto.UINT8, (2, 4, 3)), ("shape", TensorProto.INT64, (2,))],
             [make_node("Reshape", ["x", "shape"], ["y"])],

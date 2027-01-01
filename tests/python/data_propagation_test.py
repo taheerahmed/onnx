@@ -398,3 +398,26 @@ class TestDataPropagation(TestShapeInferenceHelper):
         inferred_model = onnx.shape_inference.infer_shapes(model, True, True, True)
         output = inferred_model.graph.output[0]
         assert output.type.tensor_type.shape.dim[0].dim_value == 256
+
+    @pytest.mark.parametrize("opset", [13, 14, 30])
+    def test_reshape_with_computed_shape(self, opset: int) -> None:
+        model = onnx.parser.parse_model(
+            f"""
+            <ir_version: 7, opset_import: [ "" : {opset}]>
+            agraph (float[N, 4, 5] x) => (float[A, B] z)
+            <int64 zero = {{0}}, int64[1] axes = {{0}}, int64[1] rest = {{-1}}>
+            {{
+                shape = Shape (x)
+                batch = Gather <axis = 0> (shape, zero)
+                batch_1d = Unsqueeze (batch, axes)
+                target = Concat <axis = 0> (batch_1d, rest)
+                y = Reshape (x, target)
+                z = Identity (y)
+            }}
+            """
+        )
+        inferred = onnx.shape_inference.infer_shapes(model, True, True, True)
+        (y,) = (v for v in inferred.graph.value_info if v.name == "y")
+        first, second = y.type.tensor_type.shape.dim
+        assert first.dim_param == "N"
+        assert not second.HasField("dim_value")
